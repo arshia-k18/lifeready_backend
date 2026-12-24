@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Django local DB
+db.sqlite3
+db.sqlite3.bak
+
+# Local data dumps / seeds not needed on server
+data/*.docx
+
+# OS
+Thumbs.db
+.DS_Store
