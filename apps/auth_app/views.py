@@ -15,6 +15,7 @@ from datetime import timedelta
 
 import random
 import string
+import threading
 
 from .models import School, User, ConsentRecord, EmailVerification
 from .serializers import (
@@ -31,6 +32,16 @@ VERIFICATION_CODE_TTL = timedelta(minutes=10)
 
 # Per-user cache TTL for read endpoints (MeView, ConsentView.get)
 USER_CACHE_TTL = 60  # seconds
+
+
+def _send_email_async(msg):
+    """Send an email in a background thread so the HTTP request returns immediately."""
+    def _run():
+        try:
+            msg.send(fail_silently=True)
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True).start()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -112,7 +123,9 @@ class SendVerificationCodeView(APIView):
             to=[email],
         )
         msg.attach_alternative(html_body, "text/html")
-        msg.send(fail_silently=False)
+
+        # Send in background so the API responds immediately
+        _send_email_async(msg)
 
         return Response({"detail": "code sent"}, status=status.HTTP_200_OK)
 
@@ -174,8 +187,6 @@ class RegisterView(APIView):
             )
 
         # Must have a verified record, and it must have been verified recently.
-        # We check created_at (the code was issued recently) — after VerifyCodeView
-        # flips verified=True, a fresh registration should follow within the TTL window.
         fresh_cutoff = timezone.now() - VERIFICATION_CODE_TTL
         verified = (
             EmailVerification.objects
