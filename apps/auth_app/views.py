@@ -8,8 +8,10 @@ from django.contrib.auth import authenticate
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.conf import settings
+from django.core.cache import cache
 from django.core.mail import EmailMultiAlternatives
 from pathlib import Path
+from datetime import timedelta
 
 import random
 import string
@@ -22,6 +24,13 @@ from .serializers import (
     ConsentSerializer,
     ConsentCreateSerializer,
 )
+
+
+# Verification codes are valid for this long (must match the email text: "10 minutes")
+VERIFICATION_CODE_TTL = timedelta(minutes=10)
+
+# Per-user cache TTL for read endpoints (MeView, ConsentView.get)
+USER_CACHE_TTL = 60  # seconds
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -109,7 +118,7 @@ class SendVerificationCodeView(APIView):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Verify code
+# Verify code  (now enforces 10-minute expiry)
 # ─────────────────────────────────────────────────────────────────────────────
 class VerifyCodeView(APIView):
     """POST /api/auth/verify-code/   body: { email, code }"""
@@ -125,9 +134,11 @@ class VerifyCodeView(APIView):
             .order_by("-created_at")
             .first()
         )
-        if rec is None:
+
+        # Reject if missing OR expired
+        if rec is None or rec.created_at < timezone.now() - VERIFICATION_CODE_TTL:
             return Response(
-                {"error": "کد نامعتبر است / invalid code"},
+                {"error": "کد نامعتبر یا منقضی است / invalid or expired code"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -140,7 +151,7 @@ class VerifyCodeView(APIView):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Register
+# Register  (now requires a *recent* verified record)
 # ─────────────────────────────────────────────────────────────────────────────
 class RegisterView(APIView):
     """POST /api/auth/register/   body: { email, password }"""
@@ -149,7 +160,6 @@ class RegisterView(APIView):
     def post(self, request, *args, **kwargs):
         email = (request.data.get("email") or "").strip().lower()
         password = request.data.get("password") or ""
-        
 
         if not email or not password:
             return Response(
@@ -163,16 +173,24 @@ class RegisterView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if not EmailVerification.objects.filter(email=email, verified=True).exists():
+        # Must have a verified record, and it must have been verified recently.
+        # We check created_at (the code was issued recently) — after VerifyCodeView
+        # flips verified=True, a fresh registration should follow within the TTL window.
+        fresh_cutoff = timezone.now() - VERIFICATION_CODE_TTL
+        verified = (
+            EmailVerification.objects
+            .filter(email=email, verified=True, created_at__gte=fresh_cutoff)
+            .exists()
+        )
+        if not verified:
             return Response(
-                {"error": "ایمیل تایید نشده است / email not verified"},
+                {"error": "ایمیل تایید نشده یا تایید منقضی شده است / email not verified or verification expired"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         user = User.objects.create_user(
             email=email,
             password=password,
-            
         )
 
         refresh = RefreshToken.for_user(user)
@@ -214,7 +232,7 @@ class EmailLoginView(APIView):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Current user
+# Current user  (GET cached 60s per user; PUT busts the cache)
 # ─────────────────────────────────────────────────────────────────────────────
 class MeView(generics.RetrieveUpdateAPIView):
     serializer_class = UserSerializer
@@ -223,9 +241,29 @@ class MeView(generics.RetrieveUpdateAPIView):
     def get_object(self):
         return self.request.user
 
+    def retrieve(self, request, *args, **kwargs):
+        cache_key = f"me_user_{request.user.id}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+
+        data = self.get_serializer(request.user).data
+        cache.set(cache_key, data, timeout=USER_CACHE_TTL)
+        return Response(data)
+
+    def update(self, request, *args, **kwargs):
+        response = super().update(request, *args, **kwargs)
+        cache.delete(f"me_user_{request.user.id}")
+        return response
+
+    def partial_update(self, request, *args, **kwargs):
+        response = super().partial_update(request, *args, **kwargs)
+        cache.delete(f"me_user_{request.user.id}")
+        return response
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Consent
+# Consent  (GET cached 60s per user; POST busts the cache)
 # ─────────────────────────────────────────────────────────────────────────────
 class ConsentView(generics.GenericAPIView):
     serializer_class = ConsentCreateSerializer
@@ -247,14 +285,22 @@ class ConsentView(generics.GenericAPIView):
             request.user.consent_at = timezone.now()
             request.user.save()
 
+        # Bust caches that depend on consent state
+        cache.delete(f"consent_user_{request.user.id}")
+        cache.delete(f"me_user_{request.user.id}")
+
         return Response({
             "detail": "Consent recorded.",
             "consent_required": not request.user.consent_given,
         }, status=status.HTTP_200_OK)
 
     def get(self, request, *args, **kwargs):
+        cache_key = f"consent_user_{request.user.id}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+
         consents = ConsentRecord.objects.filter(user=request.user)
-        return Response(
-            ConsentSerializer(consents, many=True).data,
-            status=status.HTTP_200_OK,
-        )
+        data = ConsentSerializer(consents, many=True).data
+        cache.set(cache_key, data, timeout=USER_CACHE_TTL)
+        return Response(data)
