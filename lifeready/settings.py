@@ -170,3 +170,5 @@ EMAIL_USE_TLS = True
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "arshia1k18@gmail.com")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "ohyxqtvaclnwvtzz")
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
+
+WHITENOISE_ROOT = BASE_DIR / "media"
