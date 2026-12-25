@@ -16,6 +16,7 @@ from datetime import timedelta
 import random
 import string
 import threading
+import logging
 
 from .models import School, User, ConsentRecord, EmailVerification
 from .serializers import (
@@ -26,6 +27,8 @@ from .serializers import (
     ConsentCreateSerializer,
 )
 
+
+logger = logging.getLogger(__name__)
 
 # Verification codes are valid for this long (must match the email text: "10 minutes")
 VERIFICATION_CODE_TTL = timedelta(minutes=10)
@@ -38,9 +41,12 @@ def _send_email_async(msg):
     """Send an email in a background thread so the HTTP request returns immediately."""
     def _run():
         try:
-            msg.send(fail_silently=True)
-        except Exception:
-            pass
+            sent = msg.send(fail_silently=False)
+            logger.info("Email sent to %s: %s", msg.to, sent)
+            print(f"EMAIL SENT OK: {msg.to}")
+        except Exception as e:
+            logger.error("Email send failed to %s: %r", msg.to, e)
+            print(f"EMAIL SEND FAILED: {e!r}")
     threading.Thread(target=_run, daemon=True).start()
 
 
@@ -186,7 +192,6 @@ class RegisterView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Must have a verified record, and it must have been verified recently.
         fresh_cutoff = timezone.now() - VERIFICATION_CODE_TTL
         verified = (
             EmailVerification.objects
