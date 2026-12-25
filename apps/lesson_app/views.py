@@ -6,6 +6,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.contrib.auth import get_user_model
+from django.db.models import Prefetch
 
 from .models import (
     Lesson, MicroStep, QuizQuestion, QuizOption,
@@ -29,8 +30,7 @@ QUIZ_COOLDOWN = timedelta(hours=2)
 def _get_user(request):
     if request.user and request.user.is_authenticated:
         return request.user
-    User = get_user_model()
-    return User.objects.first()
+    return None
 
 
 class LessonDetailView(generics.RetrieveAPIView):
@@ -39,7 +39,14 @@ class LessonDetailView(generics.RetrieveAPIView):
     lookup_field = "id"
 
     def get_queryset(self):
-        return Lesson.objects.all()
+        # Prefetch micro steps and quiz questions + their options in one query
+        return Lesson.objects.prefetch_related(
+            "micro_steps",
+            Prefetch(
+                "quiz_questions",
+                queryset=QuizQuestion.objects.prefetch_related("options").order_by("index"),
+            ),
+        )
 
 
 class LessonProgressView(generics.RetrieveUpdateAPIView):
@@ -50,10 +57,21 @@ class LessonProgressView(generics.RetrieveUpdateAPIView):
         lesson_id = self.kwargs.get("lesson_id")
         lesson = get_object_or_404(Lesson, id=lesson_id)
         user = _get_user(self.request)
+        if user is None:
+            return None
         progress, _ = LessonProgress.objects.get_or_create(user=user, lesson=lesson)
         return progress
 
+    def get(self, request, *args, **kwargs):
+        if _get_user(request) is None:
+            return Response({"micro_step_index": 0, "state": "available"},
+                            status=status.HTTP_200_OK)
+        return super().get(request, *args, **kwargs)
+
     def put(self, request, *args, **kwargs):
+        if _get_user(request) is None:
+            return Response({"error": "authentication required"},
+                            status=status.HTTP_401_UNAUTHORIZED)
         serializer = LessonProgressUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         progress = self.get_object()
@@ -75,6 +93,9 @@ class QuizStatusView(generics.GenericAPIView):
         lesson_id = self.kwargs.get("lesson_id")
         lesson = get_object_or_404(Lesson, id=lesson_id)
         user = _get_user(request)
+
+        if user is None:
+            return Response({"available": True, "retry_after_seconds": 0})
 
         last_attempt = (
             QuizAttempt.objects
@@ -109,6 +130,9 @@ class QuizAttemptView(generics.CreateAPIView):
         answers = serializer.validated_data.get("answers", {})
 
         user = _get_user(request)
+        if user is None:
+            return Response({"error": "authentication required"},
+                            status=status.HTTP_401_UNAUTHORIZED)
 
         # ── 2-hour cooldown ──
         last_attempt = (
@@ -132,11 +156,17 @@ class QuizAttemptView(generics.CreateAPIView):
 
         earned_points = 0
         total_points = 0
-        for question in lesson.quiz_questions.all():
+        # prefetch quiz questions + options once
+        questions = lesson.quiz_questions.prefetch_related("options").all()
+        for question in questions:
             total_points += question.points
             user_answer = answers.get(str(question.id))
-            correct_option = question.options.filter(is_correct=True).first()
-            if correct_option and user_answer == correct_option.id:
+            correct_option = None
+            for opt in question.options.all():
+                if opt.is_correct:
+                    correct_option = opt
+                    break
+            if correct_option and user_answer == str(correct_option.id):
                 earned_points += question.points
 
         if total_points == 0:
@@ -219,8 +249,16 @@ class PartLessonsView(generics.ListAPIView):
         return Lesson.objects.filter(part_id=part_id).order_by("number")
 
     def get_serializer_context(self):
-        return {"request": self.request}
-
+        ctx = {"request": self.request}
+        if self.request.user and self.request.user.is_authenticated:
+            qs = self.get_queryset()
+            progress_qs = (
+                LessonProgress.objects
+                .filter(user=self.request.user, lesson__in=qs)
+                .values_list("lesson_id", "state")
+            )
+            ctx["progress_map"] = dict(progress_qs)
+        return ctx
 
 class CourseLessonsView(generics.ListAPIView):
     serializer_class = LessonListSerializer
@@ -235,7 +273,16 @@ class CourseLessonsView(generics.ListAPIView):
         )
 
     def get_serializer_context(self):
-        return {"request": self.request}
+        ctx = {"request": self.request}
+        if self.request.user and self.request.user.is_authenticated:
+            qs = self.get_queryset()
+            progress_qs = (
+                LessonProgress.objects
+                .filter(user=self.request.user, lesson__in=qs)
+                .values_list("lesson_id", "state")
+            )
+            ctx["progress_map"] = dict(progress_qs)
+        return ctx
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -265,7 +312,9 @@ class BookmarkListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        qs = BookmarkedStep.objects.filter(user=self.request.user)
+        qs = (BookmarkedStep.objects
+              .filter(user=self.request.user)
+              .select_related("folder", "lesson", "step"))
         folder_id = self.request.query_params.get("folder")
         if folder_id:
             qs = qs.filter(folder_id=folder_id)
@@ -313,4 +362,6 @@ class BookmarkDetailView(generics.RetrieveDestroyAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return BookmarkedStep.objects.filter(user=self.request.user)
+        return (BookmarkedStep.objects
+                .filter(user=self.request.user)
+                .select_related("folder", "lesson", "step"))

@@ -71,15 +71,18 @@ class LessonListSerializer(serializers.ModelSerializer):
         ]
 
     def get_progress_state(self, obj):
+        # Use the prefetched map attached by the view (one query total for all lessons)
+        progress_map = self.context.get("progress_map")
+        if progress_map is not None:
+            state = progress_map.get(obj.id)
+            if state:
+                return state
+            return "available" if not obj.is_locked else "locked"
+
+        # Fallback: request.user, but no per-lesson DB hit if user is anonymous
         request = self.context.get("request")
         if request and request.user and request.user.is_authenticated:
             progress = obj.progress_records.filter(user=request.user).first()
-            if progress:
-                return progress.state
-        from django.contrib.auth import get_user_model
-        user = get_user_model().objects.first()
-        if user:
-            progress = obj.progress_records.filter(user=user).first()
             if progress:
                 return progress.state
         return "available" if not obj.is_locked else "locked"
